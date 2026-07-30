@@ -16,7 +16,7 @@ TensorRT Edge-LLM 是一个面向边缘设备（Jetson Orin、DRIVE Thor、DRIVE
 │  Stage 1:        │     │  Stage 2:        │     │  Stage 3:        │
 │  Python 导出     │ ──▶ │  C++ 引擎构建    │ ──▶ │  C++ 运行时推理  │
 │  (Checkpoint →   │     │  (ONNX → TRT     │     │  (TRT Engine →   │
-│   ONNX + 侧车)   │     │   Engine + 配置)  │     │   文本生成)       │
+│   ONNX + 侧车)   │     │   Engine + 配置)  │     │  文本/音频/动作生成) │
 └─────────────────┘     └─────────────────┘     └─────────────────┘
        │                        │                        │
        ▼                        ▼                        ▼
@@ -120,6 +120,8 @@ AutoModel.from_pretrained(model_dir)
 | **Qwen3 TTS** | TTS 系列 | `models/qwen3_tts/` |
 | **推测解码** | EAGLE3 draft, MTP draft, DFlash draft | `models/eagle3/`, `models/dflash/` |
 
+> 注：上表为顶层 LLM `model_type` 注册项。`qwen2_5_vl/`、`qwen3_vl/`、`nemotron_omni/`、`internvl3/`、`internvl3_5/`、`phi4mm/`、`alpamayo/` 等目录实现视觉/音频/动作编码器组件，由 export orchestrator 按组件类型调用，而非通过 `AutoModel` 的 `model_type` 分发。
+
 ### 2.6 LoRA 集成
 
 ```
@@ -210,7 +212,8 @@ cpp/builder/
 
 ```
 cpp/runtime/
-├── llmInferenceRuntime.{h,cpp}           ★ 统一入口
+├── llmInferenceRuntime.{h,cpp}           ★ 统一 LLM 推理入口
+├── qwen3OmniTTSRuntime.{h,cpp}           ★ Qwen3-Omni / TTS 音频生成运行时
 ├── exec/
 │   ├── engineExecutor.{h,cpp}            — TRT 引擎执行包装器
 │   ├── tensorMap.{h,cpp}                 — 张量绑定映射
@@ -247,7 +250,12 @@ cpp/runtime/
 ├── hybridCacheManager.{h,cpp}            — 混合（Mamba）缓存管理器
 ├── mambaCacheManager.{h,cpp}             — Mamba SSM 缓存
 ├── streaming.{h,cpp}                     — 流式输出
-└── features/deepstackBinding.{h,cpp}     — Deepstack 绑定
+├── features/deepstackBinding.{h,cpp}     — Deepstack 绑定
+├── audioLoader.{h,cpp}                   — 音频输入加载
+├── audioUtils.{h,cpp}                    — 音频预处理工具
+├── melSpectrogram.{h,cpp}                — 梅尔频谱计算
+├── imageUtils.{h,cpp}                    — 图像 I/O 与预处理
+└── debug/layerDebugger.h                 — 逐层调试工具
 ```
 
 ### 4.2 LLMInferenceRuntime 设计
@@ -272,14 +280,21 @@ LLMInferenceRuntime
 ├── mBaseExecutor          — 基础模型 EngineExecutor
 ├── mSharedResources       — 共享资源（KV cache, RoPE, LoRA）
 ├── mPipelineIO            — 流水线 I/O 张量
+├── mBaseTensorMap         — 基础引擎绑定映射
 ├── mDecoderRegistry       — 解码策略注册表
 ├── mStepPreparer          — 步骤预处理
-├── mEmbeddingPre          — 嵌入查找
+├── mEmbeddingPre          — 嵌入查找预处理
+├── mGemma4Ple             — Gemma4 PLE token-identity 预处理
+├── mDeepstack             — Deepstack embedding 绑定（可选）
+├── mLogitBias             — 运行时 logit 偏置资源
 ├── mVisionRunner          — 视觉多模态运行器（可选）
 ├── mAudioRunner           — 音频多模态运行器（可选）
-├── mActionRunner          — 动作/扩散运行器（可选）
+├── mActionRunner          — 动作/扩散运行器（可选，Alpamayo1）
 ├── mTokenizer             — 分词器
-└── mSystemPromptKVCacheBase — 系统提示 KV 缓存
+├── mSystemPromptKVCacheBase — 系统提示 KV 缓存
+├── mEmbedding             — 嵌入表 [vocabSize, hiddenSize]
+├── mHiddenStatesRegistry  — Thinker hidden-states 门户（Qwen3-Omni Talker / 未来 MTP）
+└── logprobs / sampling / batch-eviction 张量 — 一次性分配的 GPU/CPU 工作区
 ```
 
 ### 4.3 解码策略层次
@@ -374,6 +389,30 @@ StreamChannel（每个 slot 的通道）
   5. performBatchEvict 中清理
 ```
 
+### 4.7 特殊运行时
+
+#### Qwen3-Omni / TTS 音频生成运行时
+
+`cpp/runtime/qwen3OmniTTSRuntime.{h,cpp}` 是**独立的音频生成运行时**，与 `LLMInferenceRuntime` 并列，负责 Qwen3-Omni 和 Qwen3-TTS 的语音合成流程：
+
+```
+Qwen3OmniTTSRuntime
+├── Talker LLM         — 自回归生成 codec tokens
+├── CodePredictor LLM  — 每层 codebook 的多层 RVQ 码预测
+├── MLP text_projection — Thinker embed → Talker embed
+└── 可选 streaming callback — 逐段发射 RVQ codes
+```
+
+生命周期上，Thinker（`LLMInferenceRuntime`）通过 `getBaseModelHiddenStates()` / `getBaseModelPrefillLength()` 暴露 hidden states，TTS runtime 读取后完成 MLP 投影 → Talker → CodePredictor → RVQ codes。Code2Wav vocoding 在 example/HLAPI 层完成，不内嵌在 runtime 中。
+
+#### 动作/扩散头运行器
+
+`cpp/action/alpamayo1ActionRunner.{h,cpp}` 为 `LLMInferenceRuntime` 提供可选的 `mActionRunner`：
+
+- 输入：LLM 输出的 action tokens / embeddings
+- 输出：flow-matching 扩散轨迹生成的动作序列
+- 通过 `setActionNoiseSeed()` 控制扩散噪声
+
 ---
 
 ## 5. 关键 C++ 子系统和内核
@@ -386,7 +425,7 @@ StreamChannel（每个 slot 的通道）
 | **Kernels** | `cpp/kernels/` | FMHA (context+decode), RoPE, MoE, Mamba, EAGLE, 嵌入, 预处理, INT4 GEMM |
 | **Plugins** | `cpp/plugins/` | TRT 自定义插件: Attention, MoE, INT4 GEMM, NVFP4, Mamba, GDN, AllReduce, VIT Attention |
 | **Tokenizer** | `cpp/tokenizer/` | HuggingFace 兼容分词 (BPE), 特殊 token, 预处理 |
-| **Multimodal** | `cpp/multimodal/` | 视觉/音频 Transformer 运行器 (Qwen-VL, InternVL, Qwen-Audio) |
+| **Multimodal** | `cpp/multimodal/` | 视觉/音频 Transformer 运行器：Qwen-VL / Qwen2.5-VL / Qwen3-VL、InternVL3/3.5、Phi-4-multimodal、Nemotron-Omni、Gemma4 unified vision/audio、Code2Wav |
 | **Sampler** | `cpp/sampler/` | GPU token 采样 (greedy, top-k, top-p, temperature) |
 | **Profiling** | `cpp/profiling/` | 性能指标和计时器 |
 | **Action** | `cpp/action/` | 动作/扩散模型推理（Alpamayo1） |
@@ -475,15 +514,15 @@ cpp/kernels/kvCacheUtilKernels/        — KV 缓存工具
 │   LLMInferenceRuntime runtime(engineDir, viEngineDir,              │
 │                                loraWeightsMap, stream);            │
 │                                                                    │
-│   handleRequest(request, response, stream) {                      │
-│     ├─ Tokenize 输入                                               │
-│     ├─ 多模态预处理（图像/音频）                                   │
-│     ├─ Prefill → KV 缓存填充                                       │
-│     ├─ 生成循环 → 自回归 token 生成                                │
-│     │   ├─ 标准: 1 token/步                                        │
-│     │   └─ 推测: 多 token/步（EAGLE/MTP/DFlash）                   │
-│     └─ 返回生成的文本                                              │
-│   }                                                                │
+│   // 标准 LLM / VLM / ASR / Omni 文本推理                          │
+│   LLMInferenceRuntime runtime(engineDir, viEngineDir,              │
+│                                loraWeightsMap, stream);            │
+│   handleRequest(request, response, stream);                        │
+│                                                                    │
+│   // Qwen3-Omni / TTS 语音合成                                     │
+│   Qwen3OmniTTSRuntime ttsRuntime(talkerDir, cpDir, tokenizerDir,   │
+│                                   stream);                         │
+│   ttsRuntime.generateAudio(request, response, stream);             │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -555,14 +594,18 @@ TensorRT-Edge-LLM/
 │   │   └── ...
 │   ├── models/                             #   模型实现
 │   │   ├── default/modeling_default.py     #     基类 CausalLM
+│   │   ├── alpamayo/                       #     Alpamayo 动作专家 (flow-matching diffusion head)
+│   │   ├── qwen2_5_vl/                     #     Qwen2.5-VL 视觉编码器 + LLM
 │   │   ├── qwen3_5/                        #     Qwen3.5 系列
+│   │   ├── qwen3_5_moe/                    #     Qwen3.5 hybrid sparse MoE
 │   │   ├── qwen3_moe/                      #     Qwen3 MoE
 │   │   ├── qwen3_vl/                       #     Qwen3 VL
 │   │   ├── qwen3_omni/                     #     Qwen3 Omni
 │   │   ├── qwen3_asr/                      #     Qwen3 ASR
-│   │   ├── qwen3_tts/                      #     Qwen3 TTS
+│   │   ├── qwen3_tts/                      #     Qwen3 TTS (Talker + CodePredictor + Code2Wav)
 │   │   ├── gemma4/                         #     Gemma4 系列
 │   │   ├── nemotron_h/                     #     Nemotron-H
+│   │   ├── nemotron_omni/                  #     Nemotron-Omni (RADIO + Parakeet + NemotronH)
 │   │   ├── phi4mm/                         #     Phi-4 Multimodal
 │   │   ├── internvl3/                      #     InternVL3
 │   │   ├── internvl3_5/                    #     InternVL3.5
